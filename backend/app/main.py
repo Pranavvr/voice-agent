@@ -55,6 +55,7 @@ async def websocket_relay(client_ws: WebSocket):
     user_name = client_ws.query_params.get("name", "User")
 
     current_assistant_transcript = ""
+    tool_rounds = 0  # Tool rounds in the current user turn; see MAX_TOOL_ROUNDS.
     recent_turns: deque[tuple[str, str]] = deque(maxlen=CONTEXT_WINDOW)
 
     print(f"Connection request: {user_name} ({user_id})")
@@ -120,6 +121,7 @@ async def websocket_relay(client_ws: WebSocket):
 
             async def handle_user_turn(user_text: str):
                 """Persist the turn, then decide whether the model may answer."""
+                nonlocal tool_rounds
                 if not user_text:
                     return  # Noise or silence; stay quiet rather than replying.
 
@@ -132,6 +134,7 @@ async def websocket_relay(client_ws: WebSocket):
                 # Context excludes the current utterance; it is passed separately.
                 context = list(recent_turns)
                 recent_turns.append(("user", user_text))
+                tool_rounds = 0
 
                 if await is_in_scope(user_text, context):
                     await openai_ws.send(json.dumps({"type": "response.create"}))
@@ -155,7 +158,7 @@ async def websocket_relay(client_ws: WebSocket):
                     print(f"Upstream closed: {e}")
 
             async def downstream_loop():
-                nonlocal current_assistant_transcript
+                nonlocal current_assistant_transcript, tool_rounds
                 try:
                     while True:
                         message = await openai_ws.recv()
@@ -183,6 +186,7 @@ async def websocket_relay(client_ws: WebSocket):
                             # No transcript means nothing to classify. Answer
                             # ungated rather than leaving the user in silence.
                             logger.warning("Input transcription failed; answering ungated")
+                            tool_rounds = 0
                             await openai_ws.send(json.dumps({"type": "response.create"}))
 
                         # 3. Save AI message and run any tool calls
@@ -203,35 +207,15 @@ async def websocket_relay(client_ws: WebSocket):
                                     print(f"Assistant DB Save Error: {db_err}")
                                 current_assistant_transcript = ""
 
-                            for item in event.get("response", {}).get("output", []):
-                                if item.get("type") != "function_call":
-                                    continue
-
-                                try:
-                                    args = json.loads(item.get("arguments") or "{}")
-                                except json.JSONDecodeError:
-                                    args = {}
-
-                                print(f"Tool called: {item.get('name')}")
-                                result = await tools.dispatch(
-                                    item.get("name", ""), args, user_id=user_id
-                                )
-
-                                await openai_ws.send(
-                                    json.dumps(
-                                        {
-                                            "type": "conversation.item.create",
-                                            "item": {
-                                                "type": "function_call_output",
-                                                "call_id": item["call_id"],
-                                                "output": result,
-                                            },
-                                        }
-                                    )
-                                )
-                                await openai_ws.send(
-                                    json.dumps({"type": "response.create"})
-                                )
+                            events = await tools.handle_function_calls(
+                                event.get("response", {}).get("output", []),
+                                user_id=user_id,
+                                rounds_used=tool_rounds,
+                            )
+                            if events:
+                                tool_rounds += 1
+                            for tool_event in events:
+                                await openai_ws.send(json.dumps(tool_event))
 
                         # Forward to frontend
                         try:
