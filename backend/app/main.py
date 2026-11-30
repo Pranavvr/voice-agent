@@ -110,6 +110,24 @@ async def create_session(body: SessionRequest):
 _active_sessions = 0
 
 
+# The only events a browser may send upstream. Forwarding everything let any
+# client send its own response.create or session.update -- answering without
+# the gate, or rewriting the instructions -- so the domain lock only bound
+# clients that chose to cooperate.
+CLIENT_EVENTS = frozenset({"input_audio_buffer.append"})
+
+
+def _client_event_allowed(data: str) -> bool:
+    try:
+        etype = json.loads(data).get("type")
+    except (ValueError, AttributeError):
+        etype = None
+    if etype in CLIENT_EVENTS:
+        return True
+    logger.warning("Dropped client event %r", etype)
+    return False
+
+
 async def _reject(client_ws: WebSocket, code: int, message: str):
     """Tell the browser why before closing; close codes alone are opaque."""
     with suppress(Exception):
@@ -248,7 +266,8 @@ async def _relay(client_ws: WebSocket, user_id: str, user_name: str):
                 try:
                     while True:
                         data = await client_ws.receive_text()
-                        await openai_ws.send(data)
+                        if _client_event_allowed(data):
+                            await openai_ws.send(data)
                 except Exception as e:
                     print(f"Upstream closed: {e}")
 
