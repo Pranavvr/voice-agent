@@ -4,6 +4,7 @@
 openai_api_key = "sk-..."
 tavily_api_key = "tvly-..."
 db_password    = "change-me-to-a-strong-password"
+demo_passcode  = "share-this-with-people-you-pitch"
 
 # Optional overrides (defaults are in variables.tf):
 # aws_region = "us-east-1"

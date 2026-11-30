@@ -1,15 +1,36 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useRef, useCallback } from 'react';
 
+// Deployed, the ALB serves the page, /api and /ws on one origin. Locally the
+// page comes from Vite or Compose nginx and the backend is on :8000.
 const isProduction = window.location.protocol === 'https:';
-const WS_URL = isProduction
-  ? `wss://${window.location.host}/ws/chat`
-  : 'ws://localhost:8000/ws/chat';
+const HTTP_BASE = isProduction ? '' : 'http://localhost:8000';
+const WS_BASE = isProduction
+  ? `wss://${window.location.host}`
+  : 'ws://localhost:8000';
 
-export const useVoiceAgent = (userId = 'user_123', userName = 'Pranav') => {
+const TOKEN_KEY = 'voice-agent-token';
+
+// Storage can throw (private windows, blocked site data). The token only lets
+// a returning visitor keep their history, so losing it is harmless.
+const readToken = () => {
+  try { return localStorage.getItem(TOKEN_KEY); } catch { return null; }
+};
+const saveToken = (token) => {
+  try { localStorage.setItem(TOKEN_KEY, token); } catch { /* not persisted */ }
+};
+
+export const fetchConfig = async () => {
+  const res = await fetch(`${HTTP_BASE}/api/config`);
+  if (!res.ok) throw new Error('Backend unreachable');
+  return res.json();
+};
+
+export const useVoiceAgent = () => {
   const [isConnected, setIsConnected] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const [transcript, setTranscript] = useState('');
-  
+  const [error, setError] = useState('');
+
   const wsRef = useRef(null);
   const audioContextRef = useRef(null);
   const processorRef = useRef(null);
@@ -17,8 +38,28 @@ export const useVoiceAgent = (userId = 'user_123', userName = 'Pranav') => {
   const nextPlaybackTimeRef = useRef(0);
   const scheduledSourcesRef = useRef([]); // audio chunks queued for playback (for barge-in)
 
-  const connect = useCallback(() => {
-    const ws = new WebSocket(`${WS_URL}?user_id=${userId}&name=${userName}`);
+  // The server issues identity: exchange name (+ passcode) for a signed token,
+  // then open the relay with it.
+  const connect = useCallback(async ({ name, passcode }) => {
+    setError('');
+    let token;
+    try {
+      const res = await fetch(`${HTTP_BASE}/api/session`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, passcode, token: readToken() }),
+      });
+      if (res.status === 401) { setError('Wrong passcode.'); return; }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      ({ token } = await res.json());
+      saveToken(token);
+    } catch (err) {
+      console.error('Session request failed:', err);
+      setError('Could not reach the backend.');
+      return;
+    }
+
+    const ws = new WebSocket(`${WS_BASE}/ws/chat?token=${encodeURIComponent(token)}`);
     
     ws.onopen = () => {
       console.log('Connected to Voice Backend');
@@ -27,6 +68,14 @@ export const useVoiceAgent = (userId = 'user_123', userName = 'Pranav') => {
 
     ws.onmessage = async (event) => {
       const data = JSON.parse(event.data);
+
+      if (data.type === 'relay.error') {
+        setError(data.message);
+      }
+
+      if (data.type === 'relay.session_ended') {
+        setError('Demo session time limit reached. Connect again to keep going.');
+      }
       
       if (data.type === 'response.created') {
         setTranscript('');
@@ -60,7 +109,7 @@ export const useVoiceAgent = (userId = 'user_123', userName = 'Pranav') => {
     };
 
     wsRef.current = ws;
-  }, [userId, userName]);
+  }, []);
 
   const playAudioDelta = (base64Audio) => {
     if (!audioContextRef.current) {
@@ -109,7 +158,7 @@ export const useVoiceAgent = (userId = 'user_123', userName = 'Pranav') => {
   // Barge-in: stop every queued/playing audio chunk and reset the playback timeline to "now"
   const clearScheduledAudio = () => {
     scheduledSourcesRef.current.forEach(source => {
-      try { source.onended = null; source.stop(); } catch (e) { /* already stopped */ }
+      try { source.onended = null; source.stop(); } catch { /* already stopped */ }
     });
     scheduledSourcesRef.current = [];
     if (audioContextRef.current) {
@@ -170,5 +219,5 @@ export const useVoiceAgent = (userId = 'user_123', userName = 'Pranav') => {
     }
   };
 
-  return { isConnected, isRecording, transcript, connect, disconnect, startRecording, stopRecording };
+  return { isConnected, isRecording, transcript, error, connect, disconnect, startRecording, stopRecording };
 };

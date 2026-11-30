@@ -37,7 +37,9 @@ resource "aws_ecs_task_definition" "backend" {
     ]
     secrets = [
       { name = "OPENAI_API_KEY", valueFrom = aws_ssm_parameter.openai_api_key.arn },
-      { name = "TAVILY_API_KEY", valueFrom = aws_ssm_parameter.tavily_api_key.arn }
+      { name = "TAVILY_API_KEY", valueFrom = aws_ssm_parameter.tavily_api_key.arn },
+      { name = "SESSION_SECRET", valueFrom = aws_ssm_parameter.session_secret.arn },
+      { name = "DEMO_PASSCODE", valueFrom = aws_ssm_parameter.demo_passcode.arn }
     ]
     logConfiguration = {
       logDriver = "awslogs"

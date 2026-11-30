@@ -50,6 +50,15 @@ generates faster than real time, so seconds of speech can be scheduled in the
 `AudioContext` before the user interrupts; cancelling on the server does nothing
 about those.
 
+### Sessions and spend limits
+
+Identity is server-issued: `POST /api/session` returns an HMAC-signed token
+(`auth.py`) naming a server-chosen user id, and `/ws/chat` accepts nothing
+else. There are no accounts; a returning browser presents its old token to
+keep its history. Every session spends OpenAI Realtime credit, so a public
+deployment sets `DEMO_PASSCODE`, and `MAX_SESSION_SECONDS` /
+`MAX_CONCURRENT_SESSIONS` bound the worst case.
+
 The gate fails **open** (`guard.FAIL_OPEN`): if the classifier times out or
 errors, the turn is allowed through. A gate outage that refuses everything
 leaves the agent unusable, and the domain-locked search tool still blocks
@@ -140,7 +149,6 @@ Tracked deliberately — don't fix these outside their branch:
 
 | Gap | Branch |
 |---|---|
-| `user_id` comes from a query param (`main.py:63`), so anyone can read anyone's history | `feat/session-auth` |
 | README claims Redis session state and GPT scoring; neither exists | `chore/repo-hygiene` |
 | `print()` throughout instead of structured logging with per-session correlation IDs | `chore/repo-hygiene` |
 | `requirements.txt` is a raw `pip freeze` — ships Jupyter into the production image | `chore/repo-hygiene` |

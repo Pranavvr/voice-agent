@@ -28,7 +28,9 @@ resource "aws_iam_role_policy" "ecs_ssm" {
       Action = ["ssm:GetParameters", "ssm:GetParameter", "kms:Decrypt"]
       Resource = [
         aws_ssm_parameter.openai_api_key.arn,
-        aws_ssm_parameter.tavily_api_key.arn
+        aws_ssm_parameter.tavily_api_key.arn,
+        aws_ssm_parameter.session_secret.arn,
+        aws_ssm_parameter.demo_passcode.arn
       ]
     }]
   })
