@@ -14,6 +14,11 @@ variable "tavily_api_key" {
   sensitive = true
 }
 
+variable "demo_passcode" {
+  description = "Passcode visitors enter before a voice session starts"
+  sensitive   = true
+}
+
 variable "db_password" {
   sensitive = true
 }

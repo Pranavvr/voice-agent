@@ -2,14 +2,17 @@ import asyncio
 import json
 import logging
 import os
+import re
 from collections import deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 import websockets
 from dotenv import load_dotenv
-from fastapi import FastAPI, WebSocket
+from fastapi import FastAPI, HTTPException, WebSocket
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
-from app import crud, tools
+from app import auth, crud, tools
 from app.config import REFUSAL_INSTRUCTIONS, SYSTEM_PROMPT, TOOLS_CONFIG
 from app.database import AsyncSessionLocal, Base, engine
 from app.guard import is_in_scope
@@ -25,6 +28,9 @@ WS_URL = "wss://api.openai.com/v1/realtime?model=gpt-realtime"
 
 # Turns held in memory per connection to give the scope classifier context.
 CONTEXT_WINDOW = 8
+
+# Letters (any script), spaces, and name punctuation; see create_session.
+_NAME_CHARS = re.compile(r"[^\w\s'.-]|[\d_]")
 
 
 # --- FASTAPI LIFECYCLE ---
@@ -48,6 +54,17 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="F1 Voice Agent Backend", lifespan=lifespan)
 
+# Deployed, the ALB serves the frontend and /api on one origin, so CORS only
+# matters locally, where Vite (:5173) or Compose nginx (:80) calls :8000.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=os.getenv(
+        "CORS_ORIGINS", "http://localhost:5173,http://localhost"
+    ).split(","),
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
+)
+
 
 @app.get("/health")
 async def health_check():
@@ -60,17 +77,77 @@ async def health_check():
     }
 
 
+@app.get("/api/config")
+async def public_config():
+    """What the browser needs to know before starting a session."""
+    return {
+        "passcode_required": bool(auth.DEMO_PASSCODE),
+        "max_session_seconds": auth.MAX_SESSION_SECONDS,
+    }
+
+
+class SessionRequest(BaseModel):
+    name: str = ""
+    passcode: str = ""
+    # A previous token; a valid one keeps the visitor's user id and history.
+    token: str | None = None
+
+
+@app.post("/api/session")
+async def create_session(body: SessionRequest):
+    if not auth.passcode_ok(body.passcode):
+        raise HTTPException(status_code=401, detail="Wrong passcode")
+
+    # The name is interpolated into the session instructions, so it is reduced
+    # to something that reads as a name and cannot carry a prompt.
+    name = " ".join(_NAME_CHARS.sub("", body.name).split())[:40] or "Guest"
+    previous = auth.verify_token(body.token)
+    user_id = previous["uid"] if previous else auth.new_user_id()
+    return {"token": auth.issue_token(user_id, name), "name": name}
+
+
 # --- THE WEBSOCKET RELAY ---
+_active_sessions = 0
+
+
+async def _reject(client_ws: WebSocket, code: int, message: str):
+    """Tell the browser why before closing; close codes alone are opaque."""
+    with suppress(Exception):
+        await client_ws.send_text(
+            json.dumps({"type": "relay.error", "code": code, "message": message})
+        )
+        await client_ws.close(code=code)
+
+
 @app.websocket("/ws/chat")
 async def websocket_relay(client_ws: WebSocket):
+    global _active_sessions
     await client_ws.accept()
+
+    # Identity comes only from a token this server signed. The old user_id
+    # query param let anyone read anyone's history.
+    claims = auth.verify_token(client_ws.query_params.get("token"))
+    if claims is None:
+        await _reject(client_ws, 4401, "Session expired or invalid. Start a new one.")
+        return
+    # No await between the check and the increment, so this cannot race.
+    if _active_sessions >= auth.MAX_CONCURRENT_SESSIONS:
+        await _reject(client_ws, 4429, "The demo is at capacity. Try again shortly.")
+        return
+
+    _active_sessions += 1
+    try:
+        await _relay(client_ws, claims["uid"], claims["name"])
+    finally:
+        _active_sessions -= 1
+        with suppress(Exception):
+            await client_ws.close()
+
+
+async def _relay(client_ws: WebSocket, user_id: str, user_name: str):
     print("Client connected")
 
     headers = {"Authorization": f"Bearer {OPENAI_API_KEY}"}
-
-    # Grab user info from query params (e.g., ws://.../ws/chat?user_id=p_1&name=Pranav)
-    user_id = client_ws.query_params.get("user_id", "guest_user")
-    user_name = client_ws.query_params.get("name", "User")
 
     current_assistant_transcript = ""
     tool_rounds = 0  # Tool rounds in the current user turn; see MAX_TOOL_ROUNDS.
@@ -253,7 +330,20 @@ async def websocket_relay(client_ws: WebSocket):
                 asyncio.create_task(downstream_loop()),
             ]
             try:
-                await asyncio.wait(loops, return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait(
+                    loops,
+                    timeout=auth.MAX_SESSION_SECONDS,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    # Neither side ended: the session hit its time cap.
+                    logger.info("Session time limit reached for %s", user_id)
+                    with suppress(Exception):
+                        await client_ws.send_text(
+                            json.dumps(
+                                {"type": "relay.session_ended", "reason": "time_limit"}
+                            )
+                        )
             finally:
                 for loop in loops:
                     loop.cancel()

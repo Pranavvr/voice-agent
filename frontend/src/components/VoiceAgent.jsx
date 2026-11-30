@@ -1,26 +1,34 @@
-import React, { useState } from 'react';
-import { useVoiceAgent } from '../hooks/useVoiceAgent';
+import React, { useEffect, useState } from 'react';
+import { fetchConfig, useVoiceAgent } from '../hooks/useVoiceAgent';
 import AudioVisualizer from './AudioVisualizer';
 
 const VoiceAgent = () => {
   const [userName, setUserName] = useState('');
-  const userId = userName ? `user_${userName.toLowerCase().replace(/\s+/g, '_')}` : 'guest';
+  const [passcode, setPasscode] = useState('');
+  const [passcodeRequired, setPasscodeRequired] = useState(false);
+
+  useEffect(() => {
+    fetchConfig()
+      .then((config) => setPasscodeRequired(config.passcode_required))
+      .catch(() => { /* connect() reports an unreachable backend */ });
+  }, []);
 
   const {
     isConnected,
     isRecording,
     transcript,
+    error,
     connect,
     disconnect,
     startRecording,
     stopRecording
-  } = useVoiceAgent(userId, userName || 'User');
+  } = useVoiceAgent();
 
   const handleToggleConnection = () => {
     if (isConnected) {
       disconnect();
     } else {
-      connect();
+      connect({ name: userName, passcode });
     }
   };
 
@@ -72,6 +80,16 @@ const VoiceAgent = () => {
               className="bg-zinc-800 text-white text-sm rounded-lg px-4 py-2 outline-none border border-white/10 focus:border-violet-500 w-56 text-center"
             />
           )}
+          {!isConnected && passcodeRequired && (
+            <input
+              type="password"
+              placeholder="Demo passcode"
+              value={passcode}
+              onChange={(e) => setPasscode(e.target.value)}
+              className="bg-zinc-800 text-white text-sm rounded-lg px-4 py-2 outline-none border border-white/10 focus:border-violet-500 w-56 text-center"
+            />
+          )}
+          {error && <p className="text-red-400 text-sm">{error}</p>}
           <div className="flex gap-4">
           <button
             onClick={handleToggleConnection}

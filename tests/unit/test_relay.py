@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import WebSocketDisconnect
 
-from app import main
+from app import auth, main
 
 
 class FakeOpenAI:
@@ -77,9 +77,13 @@ async def _run(browser):
     await asyncio.wait_for(main.websocket_relay(browser), timeout=2)
 
 
+def _signed_in(**kwargs) -> FakeBrowser:
+    return FakeBrowser({"token": auth.issue_token("u_test", "Test")}, **kwargs)
+
+
 @pytest.mark.asyncio
 async def test_browser_disconnect_closes_the_openai_session(fake_openai):
-    await _run(FakeBrowser({"user_id": "u1", "name": "Test"}))
+    await _run(_signed_in())
 
     assert fake_openai.recv_cancelled
     assert fake_openai.closed
@@ -88,7 +92,46 @@ async def test_browser_disconnect_closes_the_openai_session(fake_openai):
 @pytest.mark.asyncio
 async def test_session_is_configured_for_the_server_side_gate(fake_openai):
     """create_response must be off, or OpenAI answers before the gate runs."""
-    await _run(FakeBrowser({"user_id": "u1", "name": "Test"}))
+    await _run(_signed_in())
 
     session = next(e for e in fake_openai.sent if e["type"] == "session.update")
     assert session["session"]["audio"]["input"]["turn_detection"]["create_response"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", [{}, {"token": "forged.token"}, {"user_id": "alice"}])
+async def test_unauthenticated_connections_never_reach_openai(fake_openai, query):
+    """In particular, the old ?user_id= param no longer grants an identity."""
+    browser = FakeBrowser(query)
+    await _run(browser)
+
+    assert fake_openai.sent == []
+    assert json.loads(browser.sent[0])["code"] == 4401
+
+
+@pytest.mark.asyncio
+async def test_connections_past_the_concurrency_cap_are_turned_away(fake_openai, monkeypatch):
+    monkeypatch.setattr(main, "_active_sessions", auth.MAX_CONCURRENT_SESSIONS)
+    browser = _signed_in()
+    await _run(browser)
+
+    assert fake_openai.sent == []
+    assert json.loads(browser.sent[0])["code"] == 4429
+
+
+@pytest.mark.asyncio
+async def test_session_slot_is_released_when_the_session_ends(fake_openai):
+    await _run(_signed_in())
+    assert main._active_sessions == 0
+
+
+@pytest.mark.asyncio
+async def test_sessions_end_at_the_time_cap(fake_openai, monkeypatch):
+    monkeypatch.setattr(auth, "MAX_SESSION_SECONDS", 0.05)
+    browser = _signed_in(stay=1.0)  # Would otherwise stay well past the cap.
+    await _run(browser)
+
+    assert {"type": "relay.session_ended", "reason": "time_limit"} in [
+        json.loads(m) for m in browser.sent
+    ]
+    assert fake_openai.closed
