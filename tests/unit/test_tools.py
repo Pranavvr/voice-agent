@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from app import tools
-from app.config import F1_DOMAINS
+from app.config import F1_DOMAINS, TOOLS_CONFIG
 
 
 def _fake_tavily(results=None, *, exc=None):
@@ -57,11 +57,89 @@ async def test_missing_user_id_is_filled_from_the_session(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_model_supplied_user_id_is_ignored(monkeypatch):
+    """Otherwise "check alice's history" reads another user's conversations."""
+    captured = {}
+
+    async def _fake_history(user_id: str) -> str:
+        captured["user_id"] = user_id
+        return "history"
+
+    monkeypatch.setitem(tools.TOOL_REGISTRY, "get_user_history", _fake_history)
+
+    await tools.dispatch("get_user_history", {"user_id": "alice"}, user_id="session_user")
+    assert captured["user_id"] == "session_user"
+
+
+def test_tool_schemas_do_not_expose_session_params():
+    """The model should not be offered a parameter it is not allowed to set."""
+    for tool in TOOLS_CONFIG:
+        exposed = set(tool["parameters"]["properties"]) | set(
+            tool["parameters"].get("required", [])
+        )
+        assert not exposed & tools.SESSION_PARAMS, tool["name"]
+
+
+@pytest.mark.asyncio
 async def test_tool_failure_is_reported_not_raised(monkeypatch):
     monkeypatch.setattr(tools, "_get_tavily", lambda: _fake_tavily(exc=RuntimeError("boom")))
 
     result = await tools.dispatch("f1_search", {"query": "monza"}, user_id="u1")
     assert "unavailable" in result.lower()
+
+
+# --- handle_function_calls ------------------------------------------------
+
+
+def _call(call_id, name="f1_search", arguments='{"query": "monza"}'):
+    return {"type": "function_call", "call_id": call_id, "name": name, "arguments": arguments}
+
+
+@pytest.fixture
+def fake_dispatch(monkeypatch):
+    dispatch = AsyncMock(return_value="result")
+    monkeypatch.setattr(tools, "dispatch", dispatch)
+    return dispatch
+
+
+@pytest.mark.asyncio
+async def test_response_without_calls_produces_no_events(fake_dispatch):
+    events = await tools.handle_function_calls(
+        [{"type": "message"}], user_id="u1", rounds_used=0
+    )
+    assert events == []
+    fake_dispatch.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_several_calls_get_one_follow_up_response(fake_dispatch):
+    """One response.create per call would make the model start several replies."""
+    events = await tools.handle_function_calls(
+        [_call("c1"), _call("c2")], user_id="u1", rounds_used=0
+    )
+
+    outputs = [e["item"]["call_id"] for e in events if e["type"] == "conversation.item.create"]
+    assert outputs == ["c1", "c2"]
+    assert [e["type"] for e in events].count("response.create") == 1
+    assert events[-1] == {"type": "response.create"}
+
+
+@pytest.mark.asyncio
+async def test_malformed_arguments_are_dispatched_as_empty(fake_dispatch):
+    await tools.handle_function_calls([_call("c1", arguments="{not json")], user_id="u1", rounds_used=0)
+    fake_dispatch.assert_awaited_once_with("f1_search", {}, user_id="u1")
+
+
+@pytest.mark.asyncio
+async def test_calls_past_the_round_limit_are_not_run(fake_dispatch):
+    events = await tools.handle_function_calls(
+        [_call("c1")], user_id="u1", rounds_used=tools.MAX_TOOL_ROUNDS
+    )
+
+    fake_dispatch.assert_not_called()
+    # The call still needs an output, or the conversation is left dangling.
+    assert events[0]["item"]["output"] == tools.TOOL_LIMIT_MESSAGE
+    assert events[-1] == {"type": "response.create", "response": {"tool_choice": "none"}}
 
 
 # --- f1_search ------------------------------------------------------------

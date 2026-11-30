@@ -91,8 +91,8 @@ TOOLS_CONFIG = [
         ),
         "parameters": {
             "type": "object",
-            "properties": {"user_id": {"type": "string"}},
-            "required": ["user_id"],
+            # No user_id: the relay supplies it from the session.
+            "properties": {},
         },
     },
     {
