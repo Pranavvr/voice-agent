@@ -243,7 +243,21 @@ async def websocket_relay(client_ws: WebSocket):
                 except Exception as e:
                     print(f"Downstream closed: {e}")
 
-            await asyncio.gather(upstream_loop(), downstream_loop())
+            # Either side ending ends the session. With gather(), a browser that
+            # disconnected left downstream_loop blocked on openai_ws.recv(), and
+            # the billed Realtime session stayed open until OpenAI timed it out.
+            # The finally also covers this handler being cancelled (server
+            # shutdown), which asyncio.wait does not propagate to its tasks.
+            loops = [
+                asyncio.create_task(upstream_loop()),
+                asyncio.create_task(downstream_loop()),
+            ]
+            try:
+                await asyncio.wait(loops, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for loop in loops:
+                    loop.cancel()
+                await asyncio.gather(*loops, return_exceptions=True)
 
     except Exception as e:
         print(f"Relay Error: {e}")
